@@ -1,0 +1,66 @@
+{
+  "name": "doris-typescript",
+  "version": "0.1.0",
+  "description": "Run Doris analytical SQL, key-based tables and Stream Load in Node.js over an embedded API, MySQL or HTTP.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "keywords": [
+    "doris",
+    "typescript",
+    "sql",
+    "olap",
+    "stream-load",
+    "mysql"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./errors": {
+      "types": "./dist/error-catalog.d.ts",
+      "import": "./dist/error-catalog.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "doris-ts": "./dist/cli.js",
+    "doris-typescript": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "examples",
+    "README.md",
+    "FEATURES.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:reference": "npm run build && node scripts/reference.mjs",
+    "format:check": "prettier --check src test examples scripts",
+    "start": "node dist/cli.js --server",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "datafusion-typescript": ">=0.1.0",
+    "decimal.js": ">=10",
+    "mysql-protocol": ">=0.2.0"
+  },
+  "devDependencies": {
+    "@types/node": ">=22",
+    "mysql2": ">=3",
+    "prettier": ">=3",
+    "typescript": ">=5.9"
+  },
+  "prettier": {
+    "singleQuote": true,
+    "printWidth": 110
+  }
+}
