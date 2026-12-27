@@ -2,6 +2,14 @@
   "name": "doris-typescript",
   "version": "0.1.0",
   "description": "Run Doris analytical SQL, key-based tables and Stream Load in Node.js over an embedded API, MySQL or HTTP.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/doris-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/doris-typescript",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/doris-typescript/issues"
+  },
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
