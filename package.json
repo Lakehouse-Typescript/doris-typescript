@@ -6,7 +6,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/doris-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/doris-typescript",
+  "homepage": "https://github.com/Lakehouse-Typescript/doris-typescript#readme",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/doris-typescript/issues"
   },
@@ -45,6 +45,7 @@
     "examples",
     "README.md",
     "FEATURES.md",
+    "GUIDE.md",
     "LICENSE"
   ],
   "scripts": {
