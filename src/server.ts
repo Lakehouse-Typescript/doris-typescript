@@ -170,9 +170,16 @@ function headers(req: IncomingMessage): LoadOptions {
     return /^(true|1)$/i.test(v);
   };
   const paths = get('jsonpaths');
+  const mime = get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+  const arrow =
+    mime === 'application/vnd.apache.arrow.stream'
+      ? 'arrowstream'
+      : mime === 'application/vnd.apache.arrow.file'
+        ? 'arrow'
+        : undefined;
   return {
     label: get('label'),
-    format: get('format')?.toLowerCase() as LoadOptions['format'],
+    format: (get('format')?.toLowerCase() ?? arrow) as LoadOptions['format'],
     columns: get('columns'),
     columnSeparator: get('column_separator'),
     lineDelimiter: get('line_delimiter'),
@@ -295,22 +302,49 @@ function httpServer(db: Doris, options: ServerOptions, user: string, password: s
       };
       if (Number(req.headers['content-length']) > limit) return tooLarge();
       if (req.headers.expect?.toLowerCase() === '100-continue') res.writeContinue();
-      const chunks: Buffer[] = [];
       let size = 0;
-      for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-        size += chunk.length;
-        if (size > limit) {
-          tooLarge();
-          req.resume();
-          return;
+      async function* chunks(): AsyncGenerator<Buffer> {
+        for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+          size += chunk.length;
+          if (size > limit) {
+            tooLarge();
+            req.resume();
+            throw new Error('Request body exceeds configured limit');
+          }
+          yield chunk;
         }
-        chunks.push(chunk);
+        if (!req.complete) throw new Error('Incomplete request body');
       }
-      const data = Buffer.concat(chunks, size);
-      if (req.method === 'PUT' && parts.length === 4 && action === '_stream_load') {
-        const o = headers(req);
-        return send(await db.streamLoad(b, data, { ...o, database: a }));
+      const load =
+        req.method === 'PUT' && parts.length === 4 && action === '_stream_load'
+          ? { ...headers(req), database: a }
+          : undefined;
+      if (load?.format === 'arrowstream' && (!load.compression || load.compression === 'plain')) {
+        // IPC can end before HTTP. Check all remaining bytes before the reader
+        // returns, including a disconnect or body limit violation after IPC EOS.
+        const drain = async () => {
+          if (!req.readableEnded && !res.writableEnded) {
+            for await (const _ of chunks()) {
+              /* discard */
+            }
+          }
+        };
+        async function* body() {
+          try {
+            yield* chunks();
+          } finally {
+            await drain();
+          }
+        }
+        const result = await db.streamLoad(b, body(), { ...load, signal: abort.signal });
+        // A duplicate label or an invalid mapping can skip the reader entirely.
+        await drain();
+        return send({ ...result, LoadBytes: size });
       }
+      const buffers: Buffer[] = [];
+      for await (const chunk of chunks()) buffers.push(chunk);
+      const data = Buffer.concat(buffers, size);
+      if (load) return send(await db.streamLoad(b, data, load));
       if (
         req.method === 'PUT' &&
         ((parts.length === 4 && action === '_stream_load_2pc') ||

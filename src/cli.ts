@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
@@ -6,7 +7,7 @@ import { Doris } from './database.js';
 import { lex } from './sql.js';
 import { json, type QueryResult } from './types.js';
 
-const usage = `doris-ts [options]
+const usage = `Usage: doris-ts [options]
 
   -e, --execute SQL       Execute a script and print its result sets
   -f, --file PATH         Read a SQL script
@@ -19,6 +20,10 @@ const usage = `doris-ts [options]
       --http-port PORT    HTTP port (default 8030, 0 for a free port)
   -u, --user NAME         Login name (default root). Set DORIS_PASSWORD for both listeners
   -h, --help              Print this help
+      --version           Print the package version
+
+Example:
+  doris-ts -e "SELECT 1" --json
 
 Use an interactive terminal for the SQL prompt, or pipe a script to standard input.`;
 function port(value: string) {
@@ -42,6 +47,11 @@ function print(r: QueryResult, asJson = false) {
     );
 }
 async function main() {
+  if (process.argv.length === 3 && process.argv[2] === '--version') {
+    const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
+    console.log(version);
+    return;
+  }
   const { values: v } = parseArgs({
     options: {
       execute: { type: 'string', short: 'e' },
@@ -128,6 +138,9 @@ async function main() {
   }
 }
 main().catch((e) => {
+  if (e instanceof Error && 'code' in e && e.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION') {
+    e.message = e.message.split('. To specify a positional argument')[0] + '\nRun doris-ts --help for usage.';
+  }
   console.error(e.message);
   process.exitCode = 1;
 });

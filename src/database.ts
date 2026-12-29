@@ -1,6 +1,13 @@
 import { selectBatches } from './query.js';
 import { defaults, type Environment } from './dialect.js';
-import { finishLoad, load, type LoadInput, type LoadOptions } from './load.js';
+import {
+  finishLoad,
+  isStream,
+  stageLoad,
+  type LoadInput,
+  type LoadOptions,
+  type StagedLoad,
+} from './load.js';
 import { dbOf, emptyDB, tableOf, type Catalog } from './schema.js';
 import { Cursor, DorisError, fail, lower, statements, type Parameter, type Token } from './sql.js';
 import { copyCatalog, execute } from './statements.js';
@@ -225,15 +232,32 @@ export class Session {
       return result([], [], writer.count);
     });
   }
-  streamLoad(table: string, data: LoadInput, options: LoadOptions = {}) {
-    return this.#schedule(async () => {
+  async streamLoad(table: string, data: LoadInput, options: LoadOptions = {}) {
+    const snapshot = () => {
       if (this.#transaction) fail('CONFLICT', 'Stream Load manages its own transaction');
-      const next = copyCatalog(this.#catalog),
-        database = lower(options.database ?? this.database);
-      const answer = await load(next, { ...this.#env, database }, lower(table), data, options);
-      if (answer.Status === 'Success') await this.#publish(next);
-      return answer;
-    });
+      const database = lower(options.database ?? this.database);
+      return {
+        catalog: this.#catalog,
+        env: { ...this.#env, database, variables: new Map(this.#env.variables), signal: options.signal },
+      };
+    };
+    const stage = ({ catalog, env }: ReturnType<typeof snapshot>) =>
+      stageLoad(catalog, env, lower(table), data, options);
+    const commit = async ({ result, publish }: StagedLoad) => {
+      if (publish) {
+        if (this.#transaction) fail('CONFLICT', 'Stream Load manages its own transaction');
+        const next = copyCatalog(this.#catalog);
+        if (publish(next)) await this.#publish(next);
+      }
+      return result;
+    };
+    // Waiting for the next network chunk must not hold the database queue.
+    if (isStream(data)) {
+      const base = await this.#schedule(async () => snapshot());
+      const staged = await stage(base);
+      return this.#schedule(() => commit(staged));
+    }
+    return this.#schedule(async () => commit(await stage(snapshot())));
   }
   finishLoad(id: number | string, operation: 'commit' | 'abort', database?: string) {
     return this.#schedule(async () => {

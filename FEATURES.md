@@ -38,12 +38,14 @@ await db.finishLoad(batch.TxnId, 'commit');
 
 | Input or operation | TypeScript options | HTTP headers |
 | --- | --- | --- |
-| CSV, named CSV, JSON, Parquet | `format`, `compression` | `format`, `compress_type` |
+| CSV, named CSV, JSON, Parquet, [Arrow IPC](GUIDE.md#load-arrow-from-clickhouse) | `format`, `compression` | `format`, `compress_type` |
 | Delimited fields | `columnSeparator`, `lineDelimiter`, `enclose`, `escape`, `skipLines` | `column_separator`, `line_delimiter`, `enclose`, `escape`, `skip_lines` |
 | JSON documents and lines | `stripOuterArray`, `readJsonByLine`, `jsonRoot`, `jsonPaths`, `numAsString` | `strip_outer_array`, `read_json_by_line`, `json_root`, `jsonpaths`, `num_as_string` |
 | Projection and routing | `columns`, `where`, `partitions`, `maxFilterRatio` | `columns`, `where`, `partitions`, `max_filter_ratio` |
 | Unique Key changes | `partialColumns`, `mergeType`, `delete` | `partial_columns`, `merge_type`, `delete` |
 | Retry and commit | `label`, `twoPhaseCommit` | `label`, `two_phase_commit` |
+
+Choose `format: 'arrow'` for Arrow IPC file or stream bytes. For incremental HTTP uploads, use `format: ArrowStream` or `Content-Type: application/vnd.apache.arrow.stream`. The decoder pulls chunks as it needs them. Each load shares one label and one commit across its record batches.
 
 CSV defaults to tab-separated fields and newline-separated records. An unquoted `\N` represents SQL null. Use `stripOuterArray: true` for a JSON array, or pass row objects directly. Gzip and deflate compression are supported. HTTP buffers up to 64 MiB per request by default. Set `maxBodyBytes` in `listen` to change that limit.
 

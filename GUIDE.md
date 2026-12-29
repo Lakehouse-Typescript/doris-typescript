@@ -46,6 +46,7 @@ Use `Doris.open('./data')` for persistence. A fresh catalog starts with the data
 | `stream(sql, params?, options?)` | Yields individual rows from a read snapshot |
 | `batches(sql, params?, options?)` | Yields batches with column metadata, including an empty batch for an empty result |
 | `insert(table, rows, options?)` | Writes objects in one batch, with optional `partial`, `partitions`, or `overwrite` |
+| `streamLoad(table, input, options?)` | Loads [CSV, JSON, Parquet or Arrow](FEATURES.md#stream-load) and returns row counts and a label |
 | `transaction(async tx => ...)` | Commits the callback's session on success and discards its changes on error |
 
 Pass values through `?` parameters. Query options include `maxRows` and an `AbortSignal` named `signal`. For TypeScript, use `db.query<{ store: string; revenue: string }>(sql)` to describe a result row.
@@ -57,6 +58,61 @@ to keep the column order even when a filter selects zero rows.
 For a partial update on a `UNIQUE KEY` table, supply every key column and the values you want to change. Use `null` to target a nullable key explicitly. Omitted fields and `undefined` both count as absent, so existing values in other columns stay intact.
 
 Integers in the safe JavaScript range return as numbers. Larger signed 64-bit integers return as `bigint`. Use strings for decimal and 128-bit integer inputs to preserve every digit. Both types return as strings. Dates and datetimes use SQL text.
+
+## Load Arrow from ClickHouse
+
+Read a ClickHouse HTTP result directly into a Doris table. This example uses
+Node.js 22.18 or later and a ClickHouse endpoint on port 8123.
+
+```js
+import { Doris } from 'doris-typescript';
+
+const db = await Doris.open();
+try {
+  await db.exec('CREATE TABLE orders(id BIGINT, cents INT) UNIQUE KEY(id)');
+  const response = await fetch('http://127.0.0.1:8123/', {
+    method: 'POST',
+    body: 'SELECT toInt64(9007199254740993) AS id, toInt32(1250) AS cents FORMAT ArrowStream',
+  });
+  if (!response.ok) throw new Error(await response.text());
+  const load = await db.streamLoad('orders', response.body, {
+    format: 'arrowstream',
+    label: 'orders_42',
+  });
+  if (load.Status !== 'Success') throw new Error(load.Message);
+  console.log((await db.query('SELECT * FROM orders')).rows);
+  // [{ id: 9007199254740993n, cents: 1250 }]
+} finally {
+  await db.close();
+}
+```
+
+Use `format: 'arrow'` for a `Uint8Array` holding an IPC file or a stream.
+For streaming IPC, either Arrow format also accepts an async iterable of
+byte chunks, including a Node.js readable. A load reads one IPC stream.
+Each record batch uses the same label and transaction. Repeating a committed
+label returns `Label Already Exists` and its original transaction ID.
+
+The reader matches columns and nested `STRUCT` fields by name, ignoring case
+and order. Use distinct names at each level. Binary values bound to `STRING`,
+`VARCHAR` or `CHAR` use UTF-8. Malformed text counts toward `maxFilterRatio`.
+Plain loads project the requested fields and pass each batch to the table writer.
+SQL expressions and filters work over the combined input. BIGINT, DECIMAL,
+nullable values and nested arrays keep their types. Zoned timestamps use
+UTC with up to six fractional digits in `DATETIME(6)`.
+
+Use the HTTP `format` header or forward the IPC media type
+`application/vnd.apache.arrow.stream` or `application/vnd.apache.arrow.file`.
+With `format: ArrowStream` or the stream media type, the server reads chunks
+as the decoder requests them. IPC buffers can use LZ4 or Zstandard compression.
+IPC files and uploads wrapped in gzip or deflate use a buffered path.
+
+Queries can read the last committed rows during a streaming upload. The server
+checks `maxBodyBytes` through the end of the HTTP request, then publishes the
+load atomically. A request over the limit returns HTTP 413. After a disconnect
+mid-upload or a concurrent change to the destination table, retry with the same
+label. Embedded callers can pass an `AbortSignal` as `signal` to cancel between
+Arrow batches or before commit.
 
 ## Start a local server
 

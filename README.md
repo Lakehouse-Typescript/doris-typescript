@@ -1,12 +1,12 @@
-# Doris TypeScript — Embedded OLAP database and SQL server
+# Doris TypeScript
 
-Run analytical SQL in Node.js and query the same tables through TypeScript, MySQL or HTTP. This independent implementation targets Apache Doris 4.1.6 for local analytics and integration tests. Keep data in memory or save commits to a local directory.
+Run analytical SQL in Node.js and access the same tables through TypeScript, MySQL or HTTP. This independent implementation targets Apache Doris 4.1.6 for local analytics and integration tests. Keep data in memory or save commits to a local directory.
 
 Node.js 22.18+ · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/doris-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/doris-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-From the checkout, run the sales and server examples.
+Two rows share a key in each example. One table adds their values together. The other keeps the latest value. Build the engine and run both examples from the repository root.
 
 ```sh
 npm ci
@@ -15,14 +15,16 @@ node examples/sales.mjs
 node examples/server.mjs
 ```
 
-[Daily sales](examples/sales.mjs) loads three rows with Stream Load. The two Oslo rows share the same day and store, so `AGGREGATE KEY(day, store)` combines their units and revenue.
+[Daily sales](examples/sales.mjs) sends three rows through Stream Load. Both Oslo sales happened on the same day, so `AGGREGATE KEY(day, store)` adds their units and revenue together.
 
 | Store | Units | Revenue |
 | --- | ---: | ---: |
 | Oslo | 3 | `14.75` |
 | Kyoto | 2 | `12.00` |
 
-[The server example](examples/server.mjs) loads CSV over HTTP, reads the rows through MySQL, and closes both listeners. It prints Kyoto for ID 1 and Berlin for ID 2.
+The [server example](examples/server.mjs) sends three CSV rows over HTTP to a table with `UNIQUE KEY(id)`. The last row for ID `1` replaces Paris with Kyoto. A MySQL query reads back Kyoto for ID `1` and Berlin for ID `2`, then the example closes both listeners.
+
+[Load an Arrow stream from ClickHouse](GUIDE.md#load-arrow-from-clickhouse) and keep a 64-bit order ID exact across both engines.
 
 ## Use the embedded engine
 

@@ -1,6 +1,6 @@
 import { DataType as D, Field, type DataType } from 'datafusion-typescript';
 import { Decimal } from 'decimal.js';
-import { Cursor, fail, quote } from './sql.js';
+import { Cursor, fail, lower, quote } from './sql.js';
 
 export const Exact = Decimal.clone({ precision: 160, rounding: Decimal.ROUND_HALF_UP });
 export type Value =
@@ -228,12 +228,20 @@ export function output(v: unknown): Value {
 }
 
 function dateTime(value: string, t: Type): string | undefined {
-  const m = /^(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z?)?$/.exec(value);
+  const m = /^(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(?:Z|([+-]\d{2}:\d{2}))?)?$/.exec(
+    value,
+  );
   if (!m) return;
   const full = m[1] + 'T' + (m[2] ?? '00:00:00');
   const date = new Date(full + 'Z');
   if (!Number.isFinite(+date) || date.toISOString().slice(0, 19) !== full) return;
-  if (t.kind === 'DATE') return m[1];
+  // Zoned Arrow timestamps include a numeric offset. Normalize whole seconds
+  // to UTC and retain the original fraction for DATETIME precision and rounding.
+  if (m[4]) {
+    date.setTime(Date.parse(full + m[4]));
+    if (!Number.isFinite(+date) || date.getUTCFullYear() < 0 || date.getUTCFullYear() > 9999) return;
+  }
+  if (t.kind === 'DATE') return date.toISOString().slice(0, 10);
   const digits = t.args[0] ?? 0,
     part = (m[3] ?? '').padEnd(digits + 1, '0');
   let ticks = Number(part.slice(0, digits)) + (part[digits] >= '5' ? 1 : 0);
@@ -246,6 +254,16 @@ function dateTime(value: string, t: Type): string | undefined {
     date.toISOString().slice(0, 19).replace('T', ' ') +
     (digits ? '.' + String(ticks).padStart(digits, '0') : '')
   );
+}
+
+// Each binary cell is a complete value. A leading U+FEFF belongs to the text.
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+function decodeText(bytes: Uint8Array, name: string): string {
+  try {
+    return utf8.decode(bytes);
+  } catch {
+    return fail('DATA', 'Invalid UTF-8 text for ' + name);
+  }
 }
 
 export function coerce(v: unknown, t: Type, name: string): Value {
@@ -285,7 +303,7 @@ export function coerce(v: unknown, t: Type, name: string): Value {
     case 'CHAR':
     case 'VARCHAR':
     case 'STRING': {
-      const s = typeof v === 'object' ? json(v) : String(v);
+      const s = v instanceof Uint8Array ? decodeText(v, name) : typeof v === 'object' ? json(v) : String(v);
       if (t.args.length && Buffer.byteLength(s) > t.args[0]) return bad();
       return s;
     }
@@ -325,11 +343,14 @@ export function coerce(v: unknown, t: Type, name: string): Value {
           entries.map(([k, x]) => [coerce(k, t.children![0], name), coerce(x, t.children![1], name)]),
         );
       }
+      const fields: Row = Object.create(null);
+      for (const key of Object.keys(obj)) {
+        const field = lower(key);
+        if (Object.hasOwn(fields, field)) fail('DATA', 'Duplicate STRUCT field ' + field + ' in ' + name);
+        fields[field] = (obj as Row)[key];
+      }
       return Object.fromEntries(
-        t.fields!.map((key, i) => [
-          key,
-          coerce(Object.hasOwn(obj, key) ? (obj as Row)[key] : null, t.children![i], name),
-        ]),
+        t.fields!.map((key, i) => [key, coerce(fields[lower(key)], t.children![i], name + '.' + key)]),
       );
     }
     default:

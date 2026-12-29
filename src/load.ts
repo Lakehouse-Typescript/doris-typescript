@@ -1,19 +1,33 @@
 import { randomUUID } from 'node:crypto';
 import { gunzipSync, inflateSync } from 'node:zlib';
-import { batchRows } from 'datafusion-typescript/arrow';
-import { MemorySource, openParquet } from 'datafusion-typescript/files';
+import { batchRows, isList, vectorValues, type ArrowType } from 'datafusion-typescript/arrow';
+import { IpcFileReader, IpcStreamReader, MemorySource, openParquet } from 'datafusion-typescript/files';
 import type { Environment } from './dialect.js';
 import { pathValue } from './functions.js';
 import { select } from './query.js';
-import { columnOf, dbOf, newTable, tableOf, unique, type Catalog, type Label, type Table } from './schema.js';
-import { Cursor, DorisError, fail, lex, quote, split, type Token } from './sql.js';
+import {
+  columnOf,
+  dbOf,
+  newTable,
+  tableOf,
+  unique,
+  type Catalog,
+  type Database,
+  type Label,
+  type Table,
+} from './schema.js';
+import { Cursor, DorisError, fail, lex, lower, quote, split, type Token } from './sql.js';
 import { coerce, json, scalar } from './types.js';
 import { normalize, Writer, type InputRow } from './write.js';
 
 export interface LoadOptions {
+  /** Checked before reading, between Arrow batches and at publication. */
+  signal?: AbortSignal;
   database?: string;
   label?: string;
-  format?: 'csv' | 'csv_with_names' | 'csv_with_names_and_types' | 'json' | 'parquet';
+  /** Arrow accepts IPC files and streams. ArrowStream selects streaming IPC explicitly. */
+  format?:
+    'csv' | 'csv_with_names' | 'csv_with_names_and_types' | 'json' | 'parquet' | 'arrow' | 'arrowstream';
   columns?: string;
   columnSeparator?: string;
   lineDelimiter?: string;
@@ -49,7 +63,90 @@ export interface LoadResult {
   ExistingJobStatus?: 'FINISHED' | 'RUNNING';
   TwoPhaseCommit?: 'true';
 }
-export type LoadInput = string | Uint8Array | readonly InputRow[];
+export type LoadInput = string | Uint8Array | readonly InputRow[] | AsyncIterable<Uint8Array>;
+type WriteRow = (row: InputRow) => void;
+
+export function isStream(data: LoadInput): data is AsyncIterable<Uint8Array> {
+  return typeof data === 'object' && Symbol.asyncIterator in data;
+}
+
+async function* counted(data: AsyncIterable<Uint8Array>, r: LoadResult) {
+  for await (const chunk of data) {
+    if (!(chunk instanceof Uint8Array)) fail('DATA', 'Expected Arrow IPC byte chunks');
+    r.LoadBytes += chunk.byteLength;
+    yield chunk;
+  }
+}
+
+// Validate before decoding. A struct can have ambiguous names even when every row is null.
+function checkArrowFields(type: ArrowType, path: string): void {
+  if (type.kind === 'Struct') {
+    unique(
+      type.fields.map((field) => lower(field.name)),
+      'Arrow field in ' + path,
+    );
+    for (const field of type.fields) checkArrowFields(field.type, path + '.' + field.name);
+  } else if (isList(type)) checkArrowFields(type.item.type, path);
+  else if (type.kind === 'Map') checkArrowFields(type.entries.type, path);
+  else if (type.kind === 'Dictionary') checkArrowFields(type.value, path);
+  else if (type.kind === 'RunEndEncoded') checkArrowFields(type.values.type, path);
+  else if (type.kind === 'Union') {
+    for (const [, field] of type.fields) checkArrowFields(field.type, path + '.' + field.name);
+  }
+}
+
+// Read only the requested fields. The writer owns the resulting rows, so the
+// decoded columns can be released before advancing to the next record batch.
+async function readArrow(
+  data: Uint8Array | AsyncIterable<Uint8Array>,
+  names: string[],
+  o: LoadOptions,
+  r: LoadResult,
+  write: WriteRow,
+  add: (value: unknown) => void,
+) {
+  let stream: ReturnType<typeof counted> | undefined;
+  const options = { dates: 'string', integers: 'bigint' } as const;
+  try {
+    let reader: IpcFileReader | IpcStreamReader;
+    if (
+      data instanceof Uint8Array &&
+      Buffer.from(data.buffer, data.byteOffset, Math.min(6, data.byteLength)).toString() === 'ARROW1'
+    ) {
+      if (o.format === 'arrowstream') fail('DATA', 'Expected an Arrow IPC stream, received a file');
+      reader = await IpcFileReader.open(new MemorySource(data));
+    } else if (data instanceof Uint8Array) {
+      reader = await IpcStreamReader.open([data]);
+    } else {
+      stream = counted(data, r);
+      reader = await IpcStreamReader.open(stream);
+    }
+    const fields = reader.schema.names().map(lower);
+    unique(fields, 'Arrow column');
+    const wanted = new Set(names);
+    const projection = fields.flatMap((field, i) => (o.jsonPaths || wanted.has(field) ? [i] : []));
+    if (!projection.length) fail('DATA', 'Arrow schema has no matching input columns');
+    for (const i of projection) checkArrowFields(reader.schema.fields[i].type, fields[i]);
+    const keys = projection.map((i) => fields[i]);
+    for await (const batch of reader.batches({ projection })) {
+      o.signal?.throwIfAborted();
+      if (o.jsonPaths) {
+        for (const row of batchRows(batch, options)) add(row);
+        continue;
+      }
+      const values = batch.columns.map((column, i) => vectorValues(column, options, keys[i]));
+      for (let i = 0; i < batch.numRows; i++) {
+        const row: InputRow = Object.create(null);
+        for (let j = 0; j < keys.length; j++) row[keys[j]] = values[j][i];
+        r.NumberTotalRows++;
+        write(row);
+      }
+    }
+  } finally {
+    await stream?.return(undefined);
+  }
+}
+
 const decode = (s: string) =>
   s.replace(/\\(?:x([\da-f]{2})|([trn]))/gi, (_m, hex, k) =>
     hex ? String.fromCharCode(parseInt(hex, 16)) : k === 't' ? '\t' : k === 'r' ? '\r' : '\n',
@@ -138,8 +235,7 @@ function mapping(t: Table, o: LoadOptions) {
     fail('SYNTAX', 'One JSON path is required per input column');
   return { names, expressions };
 }
-async function readRows(data: LoadInput, names: string[], o: LoadOptions, r: LoadResult) {
-  const rows: InputRow[] = [];
+async function readRows(data: LoadInput, names: string[], o: LoadOptions, r: LoadResult, write: WriteRow) {
   function add(value: unknown) {
     r.NumberTotalRows++;
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -154,17 +250,25 @@ async function readRows(data: LoadInput, names: string[], o: LoadOptions, r: Loa
       r.NumberFilteredRows++;
       return;
     }
-    rows.push(Object.fromEntries(pairs.filter(([, v]) => v !== undefined)));
+    write(Object.fromEntries(pairs.filter(([, v]) => v !== undefined)));
   }
+  const arrow = o.format === 'arrow' || o.format === 'arrowstream';
+  if (isStream(data)) {
+    if (!arrow || (o.compression && o.compression !== 'plain'))
+      fail('UNSUPPORTED', 'Use Arrow IPC streams with internal compression for async byte chunks');
+    return readArrow(data, names, o, r, write, add);
+  }
+  if (arrow && !(data instanceof Uint8Array)) fail('DATA', 'Expected Arrow IPC bytes');
   if (typeof data !== 'string' && !(data instanceof Uint8Array)) {
     for (const row of data) add(row);
-    return rows;
+    return;
   }
   let bytes: Uint8Array = typeof data === 'string' ? Buffer.from(data) : data;
   const opts = { maxOutputLength: 256 * 1024 * 1024 };
   if (o.compression === 'gzip' || o.compression === 'gz') bytes = gunzipSync(bytes, opts);
   else if (o.compression === 'deflate') bytes = inflateSync(bytes, opts);
   else if (o.compression && o.compression !== 'plain') fail('UNSUPPORTED', 'Unknown compression');
+  if (arrow) return readArrow(bytes, names, o, r, write, add);
   if (o.format === 'parquet') {
     const file = await openParquet(new MemorySource(bytes));
     try {
@@ -173,7 +277,7 @@ async function readRows(data: LoadInput, names: string[], o: LoadOptions, r: Loa
     } finally {
       await file.close();
     }
-    return rows;
+    return;
   }
   const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   if (o.format === 'json') {
@@ -204,10 +308,9 @@ async function readRows(data: LoadInput, names: string[], o: LoadOptions, r: Loa
       if (skip-- > 0) continue;
       r.NumberTotalRows++;
       if (fields.length !== names.length) r.NumberFilteredRows++;
-      else rows.push(Object.fromEntries(names.map((k, i) => [k, fields[i]])));
+      else write(Object.fromEntries(names.map((k, i) => [k, fields[i]])));
     }
   }
-  return rows;
 }
 
 async function transform(
@@ -220,7 +323,6 @@ async function transform(
   r: LoadResult,
 ) {
   const removed = new Set<InputRow>();
-  if (!map.expressions.size && !o.where && !o.delete) return { rows, removed };
   const columns = new Set([...map.names, ...map.expressions.keys()]);
   const internal = (initial: string) => {
     let name = initial;
@@ -285,13 +387,18 @@ async function transform(
   return { rows: output, removed };
 }
 
-export async function load(
+export interface StagedLoad {
+  result: LoadResult;
+  publish?: (catalog: Catalog) => boolean;
+}
+
+export async function stageLoad(
   catalog: Catalog,
   env: Environment,
   name: string,
   data: LoadInput,
   o: LoadOptions,
-): Promise<LoadResult> {
+): Promise<StagedLoad> {
   const start = performance.now();
   const r: LoadResult = {
     TxnId: 0,
@@ -307,21 +414,26 @@ export async function load(
         ? Buffer.byteLength(data)
         : data instanceof Uint8Array
           ? data.byteLength
-          : Buffer.byteLength(json(data)),
+          : isStream(data)
+            ? 0
+            : Buffer.byteLength(json(data)),
     LoadTimeMs: 0,
   };
-  try {
-    const db = dbOf(catalog, env.database);
-    if (!/^[-a-zA-Z0-9_:]{1,128}$/.test(r.Label)) fail('DATA', 'Invalid load label');
+  const duplicate = (db: Database) => {
     const old = db.labels.get(r.Label),
       pending = db.pending.get(r.Label);
-    if (old || pending) {
-      r.Status = 'Label Already Exists';
-      r.ExistingJobStatus = old ? 'FINISHED' : 'RUNNING';
-      r.TxnId = (old ?? pending!.info).id;
-      r.Message = 'Label [' + r.Label + '] has already been used';
-      return r;
-    }
+    if (!old && !pending) return false;
+    r.Status = 'Label Already Exists';
+    r.ExistingJobStatus = old ? 'FINISHED' : 'RUNNING';
+    r.TxnId = (old ?? pending!.info).id;
+    r.Message = 'Label [' + r.Label + '] has already been used';
+    return true;
+  };
+  try {
+    env.signal?.throwIfAborted();
+    const db = dbOf(catalog, env.database);
+    if (!/^[-a-zA-Z0-9_:]{1,128}$/.test(r.Label)) fail('DATA', 'Invalid load label');
+    if (duplicate(db)) return { result: r };
     const t = tableOf(db, name),
       ratio = o.maxFilterRatio ?? 0;
     if (!(ratio >= 0 && ratio <= 1)) fail('DATA', 'max_filter_ratio must be between 0 and 1');
@@ -334,48 +446,70 @@ export async function load(
         partitions: o.partitions,
         delete: o.mergeType === 'DELETE',
       });
-    const rows = await readRows(data, map.names, o, r);
-    const transformed = await transform(catalog, env, t, rows, map, o, r);
     let firstError = '';
-    for (const row of transformed.rows) {
+    const write = (row: InputRow, remove = false) => {
       try {
-        writer.add(row, o.mergeType === 'DELETE' || transformed.removed.has(row));
+        writer.add(row, o.mergeType === 'DELETE' || remove);
       } catch (e) {
         if (!(e instanceof DorisError) || e.code !== 'DATA') throw e;
         r.NumberFilteredRows++;
         firstError ||= e.message;
       }
+    };
+    if (map.expressions.size || o.where || o.delete) {
+      const rows: InputRow[] = [];
+      await readRows(data, map.names, o, r, (row) => rows.push(row));
+      const transformed = await transform(catalog, env, t, rows, map, o, r);
+      for (const row of transformed.rows) write(row, transformed.removed.has(row));
+    } else {
+      await readRows(data, map.names, o, r, write);
     }
     if (r.NumberTotalRows === 0) fail('DATA', 'No data to load');
     if (r.NumberFilteredRows > ratio * (r.NumberTotalRows - r.NumberUnselectedRows))
       fail('DATA', 'Too many filtered rows' + (firstError ? ' — ' + firstError : ''));
-    r.NumberLoadedRows = writer.count;
-    r.TxnId = catalog.nextId++;
-    const info: Label = {
-      id: r.TxnId,
-      table: name,
-      total: r.NumberTotalRows,
-      loaded: writer.count,
-      filtered: r.NumberFilteredRows,
-      bytes: r.LoadBytes,
-      time: new Date().toISOString(),
-    };
     const after = await writer.finish(catalog, env);
-    if (o.twoPhaseCommit) {
-      db.pending.set(r.Label, { before: t, after, info });
-      r.TwoPhaseCommit = 'true';
-    } else {
-      db.tables.set(name, after);
-      db.labels.set(r.Label, info);
-    }
-    r.Status = 'Success';
-    r.Message = 'OK';
+    // An upload may span other commits. Publish only its own change against
+    // the latest catalog, assigning the transaction ID inside the commit queue.
+    const publish = (next: Catalog) => {
+      if (env.signal?.aborted) {
+        r.Message = 'Stream Load cancelled';
+        return false;
+      }
+      const current = next.databases.get(env.database);
+      if (current && duplicate(current)) return false;
+      if (!current || current.tables.get(name) !== t) {
+        r.Message = 'Table changed during Stream Load. Retry the load.';
+        return false;
+      }
+      r.NumberLoadedRows = writer.count;
+      r.TxnId = next.nextId++;
+      const info: Label = {
+        id: r.TxnId,
+        table: name,
+        total: r.NumberTotalRows,
+        loaded: writer.count,
+        filtered: r.NumberFilteredRows,
+        bytes: r.LoadBytes,
+        time: new Date().toISOString(),
+      };
+      if (o.twoPhaseCommit) {
+        current.pending.set(r.Label, { before: t, after, info });
+        r.TwoPhaseCommit = 'true';
+      } else {
+        current.tables.set(name, after);
+        current.labels.set(r.Label, info);
+      }
+      r.Status = 'Success';
+      r.Message = 'OK';
+      return true;
+    };
+    return { result: r, publish };
   } catch (e) {
     r.Message = e instanceof Error ? e.message : String(e);
   } finally {
     r.LoadTimeMs = Math.ceil(performance.now() - start);
   }
-  return r;
+  return { result: r };
 }
 export function finishLoad(catalog: Catalog, database: string, id: number | string, op: 'commit' | 'abort') {
   const db = dbOf(catalog, database);
