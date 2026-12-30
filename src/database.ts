@@ -1,4 +1,4 @@
-import { selectBatches } from './query.js';
+import { selectArrow, selectBatches } from './query.js';
 import { defaults, type Environment } from './dialect.js';
 import {
   finishLoad,
@@ -23,6 +23,11 @@ export interface OpenOptions {
 export interface QueryOptions {
   signal?: AbortSignal;
   maxRows?: number;
+}
+export interface ArrowQueryOptions extends QueryOptions {
+  /** IPC stream by default. Files include a random access footer. */
+  format?: 'stream' | 'file';
+  compression?: 'uncompressed' | 'lz4_frame' | 'zstd';
 }
 export interface InsertOptions extends Omit<WriteOptions, 'delete'> {
   database?: string;
@@ -170,27 +175,70 @@ export class Session {
   ): Promise<QueryResult<R>> {
     return (await this.run(sql, parameters, false, options))[0] as QueryResult<R>;
   }
+  async #snapshot(sql: string, parameters: readonly Parameter[], options: QueryOptions) {
+    const parts = statements(sql, parameters);
+    if (parts.length !== 1 || !['SELECT', 'WITH', 'VALUES', 'EXPLAIN', '('].includes(parts[0][0].key)) {
+      fail('SYNTAX', 'Streaming requires a single read query');
+    }
+    if (options.maxRows !== undefined && (!Number.isSafeInteger(options.maxRows) || options.maxRows < 0)) {
+      fail('DATA', 'Invalid row limit');
+    }
+    return this.#schedule(async () => {
+      const signals = [this.#controller.signal, this.#runtime.controller.signal];
+      if (options.signal) {
+        signals.push(options.signal);
+      }
+      const timeout = Number(this.#env.variables.get('query_timeout')) * 1000;
+      if (timeout > 0) {
+        signals.push(AbortSignal.timeout(timeout));
+      }
+      return {
+        tokens: parts[0],
+        catalog: this.#catalog,
+        env: { ...this.#env, variables: new Map(this.#env.variables), signal: AbortSignal.any(signals) },
+      };
+    });
+  }
+  /** Emit the query's physical columns as Arrow IPC chunks. */
+  async *arrowStream(
+    sql: string,
+    parameters: readonly Parameter[] = [],
+    options: ArrowQueryOptions = {},
+  ): AsyncGenerator<Uint8Array> {
+    if (options.format !== undefined && !['file', 'stream'].includes(options.format)) {
+      fail('DATA', 'Invalid Arrow format');
+    }
+    if (
+      options.compression !== undefined &&
+      !['uncompressed', 'lz4_frame', 'zstd'].includes(options.compression)
+    ) {
+      fail('DATA', 'Invalid Arrow compression');
+    }
+    const { catalog, env, tokens } = await this.#snapshot(sql, parameters, options);
+    for await (const chunk of selectArrow(catalog, env, tokens, options)) {
+      env.signal.throwIfAborted();
+      yield chunk;
+    }
+  }
+  /** Collect the query as one Arrow IPC stream or file. */
+  async queryArrow(
+    sql: string,
+    parameters: readonly Parameter[] = [],
+    options: ArrowQueryOptions = {},
+  ): Promise<Uint8Array> {
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of this.arrowStream(sql, parameters, options)) {
+      chunks.push(chunk);
+    }
+    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+  }
   async *batches<R = Row>(
     sql: string,
     parameters: readonly Parameter[] = [],
     options: QueryOptions = {},
   ): AsyncGenerator<QueryResult<R>> {
-    const parts = statements(sql, parameters);
-    if (parts.length !== 1 || !['SELECT', 'WITH', 'VALUES', 'EXPLAIN', '('].includes(parts[0][0].key))
-      fail('SYNTAX', 'Streaming requires a single read query');
-    if (options.maxRows !== undefined && (!Number.isSafeInteger(options.maxRows) || options.maxRows < 0))
-      fail('DATA', 'Invalid row limit');
-    const { catalog, env } = await this.#schedule(async () => {
-      const signals = [this.#controller.signal, this.#runtime.controller.signal];
-      if (options.signal) signals.push(options.signal);
-      const timeout = Number(this.#env.variables.get('query_timeout')) * 1000;
-      if (timeout > 0) signals.push(AbortSignal.timeout(timeout));
-      return {
-        catalog: this.#catalog,
-        env: { ...this.#env, variables: new Map(this.#env.variables), signal: AbortSignal.any(signals) },
-      };
-    });
-    for await (const { columns, rows, affectedRows } of selectBatches(catalog, env, parts[0], options)) {
+    const { catalog, env, tokens } = await this.#snapshot(sql, parameters, options);
+    for await (const { columns, rows, affectedRows } of selectBatches(catalog, env, tokens, options)) {
       env.signal.throwIfAborted();
       yield { columns, rows: rows as R[], affectedRows };
     }

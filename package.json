@@ -55,7 +55,10 @@
     "test:reference": "npm run build && node scripts/reference.mjs",
     "format:check": "prettier --check src test examples scripts",
     "start": "node dist/cli.js --server",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "lint": "node scripts/lint.mjs",
+    "lint:folders": "node scripts/lint.mjs --folders",
+    "lint:code": "oxlint . --disable-nested-config --format unix"
   },
   "dependencies": {
     "datafusion-typescript": ">=0.1.0",
@@ -65,6 +68,7 @@
   "devDependencies": {
     "@types/node": ">=22",
     "mysql2": ">=3",
+    "oxlint": ">=1.95.0",
     "prettier": ">=3",
     "typescript": ">=5.9"
   },

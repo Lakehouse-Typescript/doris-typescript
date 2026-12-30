@@ -4,6 +4,7 @@ export {
   PreparedStatement,
   type OpenOptions,
   type QueryOptions,
+  type ArrowQueryOptions,
   type InsertOptions,
 } from './database.js';
 export { DorisError, type ErrorCode, type Parameter } from './sql.js';

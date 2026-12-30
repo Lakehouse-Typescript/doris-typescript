@@ -161,6 +161,33 @@ function header(req: IncomingMessage, key: string) {
   const raw = req.headers[key];
   return Array.isArray(raw) ? raw[0] : raw;
 }
+const arrowTypes = {
+  stream: 'application/vnd.apache.arrow.stream',
+  file: 'application/vnd.apache.arrow.file',
+} as const;
+function queryFormat(accept = '') {
+  let best = 0,
+    format: keyof typeof arrowTypes | undefined;
+  for (const range of accept.toLowerCase().split(',')) {
+    const [mime, ...parameters] = range.trim().split(/\s*;\s*/);
+    const weight = parameters.find((p) => p.startsWith('q='));
+    const quality = weight ? Number(weight.slice(2)) : 1;
+    if (!(quality > best && quality <= 1)) {
+      continue;
+    }
+    if (mime === arrowTypes.stream) {
+      format = 'stream';
+    } else if (mime === arrowTypes.file) {
+      format = 'file';
+    } else if (mime === 'application/json') {
+      format = undefined;
+    } else {
+      continue;
+    }
+    best = quality;
+  }
+  return format;
+}
 function headers(req: IncomingMessage): LoadOptions {
   const get = (name: string) => header(req, name);
   const bool = (name: string) => {
@@ -171,12 +198,7 @@ function headers(req: IncomingMessage): LoadOptions {
   };
   const paths = get('jsonpaths');
   const mime = get('content-type')?.split(';', 1)[0].trim().toLowerCase();
-  const arrow =
-    mime === 'application/vnd.apache.arrow.stream'
-      ? 'arrowstream'
-      : mime === 'application/vnd.apache.arrow.file'
-        ? 'arrow'
-        : undefined;
+  const arrow = mime === arrowTypes.stream ? 'arrowstream' : mime === arrowTypes.file ? 'arrow' : undefined;
   return {
     label: get('label'),
     format: (get('format')?.toLowerCase() ?? arrow) as LoadOptions['format'],
@@ -238,6 +260,22 @@ function httpRows(batch: QueryResult) {
         ']',
     )
     .join(',');
+}
+async function sendArrow(
+  res: ServerResponse,
+  chunks: AsyncIterable<Uint8Array>,
+  format: keyof typeof arrowTypes,
+  signal: AbortSignal,
+) {
+  for await (const chunk of chunks) {
+    if (!res.headersSent) {
+      res.writeHead(200, { 'content-type': arrowTypes[format] });
+    }
+    if (!res.write(chunk)) {
+      await once(res, 'drain', { signal });
+    }
+  }
+  res.end();
 }
 async function sendResult(
   res: ServerResponse,
@@ -380,6 +418,16 @@ function httpServer(db: Doris, options: ServerOptions, user: string, password: s
           await using session = db.connect(action, user);
           const stream = header(req, 'x-doris-stream')?.toLowerCase() !== 'false';
           const signal = abort.signal;
+          res.setHeader('vary', 'Accept');
+          const format = queryFormat(header(req, 'accept'));
+          if (format) {
+            const chunks = session.arrowStream(body.stmt, [], {
+              format,
+              signal,
+              maxRows: stream ? undefined : maxRows,
+            });
+            return await sendArrow(res, chunks, format, signal);
+          }
           if (stream && ['SELECT', 'WITH', 'VALUES', 'EXPLAIN', '('].includes(lex(body.stmt)[0]?.key)) {
             return await sendResult(res, session.batches(body.stmt, [], { signal }), start, signal, true);
           }

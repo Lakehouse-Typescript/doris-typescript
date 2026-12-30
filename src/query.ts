@@ -1,3 +1,4 @@
+import { promoteArithmetic } from './arithmetic.js';
 import { information } from './information.js';
 import { bindPartitions, checkPartitions, partitionOf } from './partition.js';
 import {
@@ -6,9 +7,10 @@ import {
   Field,
   Schema,
   SessionContext,
+  type RecordBatch,
   type TableProvider,
 } from 'datafusion-typescript';
-import { vectorValues } from 'datafusion-typescript/arrow';
+import { IpcWriter, type IpcWriteOptions, vectorValues } from 'datafusion-typescript/arrow';
 import { Engine, ViewTable, type Statement } from 'datafusion-typescript/engine';
 import { render, type Environment } from './dialect.js';
 import { registerFunctions } from './functions.js';
@@ -151,12 +153,72 @@ export async function select(
   }
   return answer!;
 }
-export async function* selectBatches(
+type Batches = AsyncIterable<RecordBatch> | readonly RecordBatch[];
+
+async function* rows(schema: Schema, batches: Batches): AsyncGenerator<Selection> {
+  const fields = schema.fields.map((f) => ({ name: f.name, type: fromArrow(f.type), nullable: f.nullable }));
+  const columns = fields.map((f) => ({ ...f, type: typeSQL(f.type) }));
+  let sent = false;
+  for await (const batch of batches) {
+    if (!batch.numRows) {
+      continue;
+    }
+    const rows: Row[] = [];
+    const vectors = batch.columns.map((v) => vectorValues(v, { integers: 'bigint', dates: 'string' }));
+    for (let i = 0; i < batch.numRows; i++) {
+      const pairs = fields.map((f, j) => {
+        let v: Value = output(vectors[j][i]);
+        if (f.type.kind === 'DATETIME' && typeof v === 'string') {
+          v = v.replace('T', ' ').replace(/(Z|\+00:00)$/, '');
+        }
+        return [f.name, v] as const;
+      });
+      rows.push(Object.fromEntries(pairs));
+    }
+    sent = true;
+    yield { fields, columns, rows, affectedRows: 0 };
+  }
+  if (!sent) {
+    yield { fields, columns, rows: [], affectedRows: 0 };
+  }
+}
+
+export function selectBatches(
   catalog: Catalog,
   env: Environment,
   tokens: Token[],
   options: SelectOptions = {},
-): AsyncGenerator<Selection> {
+) {
+  return read(catalog, env, tokens, options, rows);
+}
+
+export function selectArrow(
+  catalog: Catalog,
+  env: Environment,
+  tokens: Token[],
+  options: SelectOptions & Pick<IpcWriteOptions, 'format' | 'compression'>,
+) {
+  return read(catalog, env, tokens, options, async function* (schema, batches) {
+    const writer = new IpcWriter(schema, {
+      format: options.format ?? 'stream',
+      compression: options.compression ?? 'uncompressed',
+    });
+    for await (const batch of batches) {
+      if (batch.numRows) {
+        yield writer.encode(batch.withSchema(schema));
+      }
+    }
+    yield writer.finish();
+  });
+}
+
+async function* read<T>(
+  catalog: Catalog,
+  env: Environment,
+  tokens: Token[],
+  options: SelectOptions,
+  consume: (schema: Schema, batches: Batches) => AsyncGenerator<T>,
+): AsyncGenerator<T> {
   const signal = env.signal ?? new AbortController().signal;
   signal.throwIfAborted();
   await using ctx = new SessionContext({
@@ -222,7 +284,7 @@ export async function* selectBatches(
     const stmt = engine.parseOne(sql(tokens, env.database));
     readOnly(stmt);
     const repeated = disambiguate(stmt);
-    const plan = await ctx.state.plan(stmt);
+    const plan = promoteArithmetic(await ctx.state.plan(stmt));
     if (options.scalarProjection && (plan.kind !== 'projection' || plan.input.kind !== 'tableScan'))
       fail('SYNTAX', 'Generated columns require a scalar expression');
     if (['ddl', 'dml', 'copy', 'statement'].includes(plan.kind)) fail('UNSUPPORTED', 'Expected a query plan');
@@ -235,30 +297,11 @@ export async function* selectBatches(
         n = 1;
       while (used.has(name)) name = base + '_' + n++;
       used.add(name);
-      return { name, type: fromArrow(f.type), nullable: f.nullable };
+      return f.withName(name);
     });
-    const columns = fields.map((f) => ({ ...f, type: typeSQL(f.type) }));
-    let sent = false;
-    if (!options.schemaOnly && options.maxRows !== 0) {
-      const data = options.maxRows === undefined ? frame : frame.limit(options.maxRows);
-      for await (const batch of data.batches({ signal })) {
-        if (!batch.numRows) continue;
-        const rows: Row[] = [];
-        const vectors = batch.columns.map((v) => vectorValues(v, { integers: 'bigint', dates: 'string' }));
-        for (let i = 0; i < batch.numRows; i++) {
-          const pairs = fields.map((f, j) => {
-            let v: Value = output(vectors[j][i]);
-            if (f.type.kind === 'DATETIME' && typeof v === 'string')
-              v = v.replace('T', ' ').replace(/(Z|\+00:00)$/, '');
-            return [f.name, v] as const;
-          });
-          rows.push(Object.fromEntries(pairs));
-        }
-        sent = true;
-        yield { fields, columns, rows, affectedRows: 0 };
-      }
-    }
-    if (!sent) yield { fields, columns, rows: [], affectedRows: 0 };
+    const schema = new Schema(fields, frame.schema.metadata);
+    const data = options.maxRows === undefined ? frame : frame.limit(options.maxRows);
+    yield* consume(schema, options.schemaOnly || options.maxRows === 0 ? [] : data.batches({ signal }));
   } catch (e) {
     if (e instanceof DorisError || signal.aborted) throw e;
     throw new DorisError('QUERY', e instanceof Error ? e.message : String(e), { cause: e });

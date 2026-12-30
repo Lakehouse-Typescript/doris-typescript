@@ -20,6 +20,10 @@ Database, table, and column identifiers use lowercase lookup. Partition names re
 
 Column types include signed integers through `LARGEINT`, boolean, float, double, decimal with up to 76 digits, date, datetime with up to six fractional digits, character strings with byte limits, JSON, variant, arrays, maps, structs, bitmaps, and HLL. The embedded API represents JSON and variant as JSON text. Arrays, maps, and structs use native JavaScript collections and objects.
 
+Integer addition, subtraction and multiplication promote the wider operand by one step from `TINYINT` through `BIGINT` before evaluation. For two `INT` columns, `SUM(qty * price)` uses a `BIGINT` product for each row.
+
+[Arrow query output](GUIDE.md#return-query-results-as-arrow) preserves typed columns through the embedded API and HTTP. Both paths support IPC streams and files.
+
 ## Stream Load
 
 Use [Stream Load](https://doris.apache.org/docs/4.x/data-operate/import/import-way/stream-load-manual/) through `db.streamLoad(table, data, options)` or `PUT /api/{database}/{table}/_stream_load`. Both paths share validation, column mappings, filters, and key handling.

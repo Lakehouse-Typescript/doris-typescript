@@ -45,6 +45,8 @@ Use `Doris.open('./data')` for persistence. A fresh catalog starts with the data
 | `run(script, [], true)` | Returns every result in order |
 | `stream(sql, params?, options?)` | Yields individual rows from a read snapshot |
 | `batches(sql, params?, options?)` | Yields batches with column metadata, including an empty batch for an empty result |
+| `queryArrow(sql, params?, options?)` | Returns an Arrow IPC stream or file as a `Uint8Array` |
+| `arrowStream(sql, params?, options?)` | Yields Arrow IPC chunks from a read snapshot |
 | `insert(table, rows, options?)` | Writes objects in one batch, with optional `partial`, `partitions`, or `overwrite` |
 | `streamLoad(table, input, options?)` | Loads [CSV, JSON, Parquet or Arrow](FEATURES.md#stream-load) and returns row counts and a label |
 | `transaction(async tx => ...)` | Commits the callback's session on success and discards its changes on error |
@@ -113,6 +115,34 @@ load atomically. A request over the limit returns HTTP 413. After a disconnect
 mid-upload or a concurrent change to the destination table, retry with the same
 label. Embedded callers can pass an `AbortSignal` as `signal` to cancel between
 Arrow batches or before commit.
+
+## Return query results as Arrow
+
+Pass an Arrow stream straight from a read query to another table. This example keeps both the stock codes and the extended prices as signed 64-bit integers.
+
+```js
+import { open } from 'doris-typescript';
+
+const db = await open();
+try {
+  await db.exec(`
+    CREATE TABLE stock (sku BIGINT, qty INT, cents INT) UNIQUE KEY(sku);
+    INSERT INTO stock VALUES (9007199254740993, 1000000, 100000);
+    CREATE TABLE totals (sku BIGINT, value_cents BIGINT) UNIQUE KEY(sku);
+  `);
+  const sales = db.arrowStream('SELECT sku, qty * cents AS value_cents FROM stock WHERE qty >= ?', [1]);
+  const load = await db.streamLoad('totals', sales, { format: 'arrowstream' });
+  if (load.Status !== 'Success') throw new Error(load.Message);
+  const file = await db.queryArrow('SELECT * FROM totals', [], { format: 'file' });
+  console.log(file.byteLength);
+} finally {
+  await db.close();
+}
+```
+
+Both methods accept a single read query, positional parameters, `maxRows` and `signal`. The default output is an uncompressed IPC stream. Choose `format: 'file'` for a seekable file, or `compression: 'lz4_frame'` or `'zstd'` for compressed batches. An empty result retains its field names and types.
+
+Use `Accept: application/vnd.apache.arrow.stream` or `Accept: application/vnd.apache.arrow.file` with `POST /api/query/internal/test` to receive IPC over HTTP. JSON remains the default. Check the response content type before passing the body to an Arrow reader. Query errors use the JSON error response.
 
 ## Start a local server
 
