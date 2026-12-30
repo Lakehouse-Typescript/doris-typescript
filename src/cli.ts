@@ -7,7 +7,10 @@ import { Doris } from './database.js';
 import { lex } from './sql.js';
 import { json, type QueryResult } from './types.js';
 
-const usage = `Usage: doris-ts [options]
+const invokedName = process.argv[1]?.split(/[\\/]/).pop();
+const cliName = invokedName === 'doris-typescript' ? invokedName : 'doris-ts';
+
+const usage = `Usage: ${cliName} [options]
 
   -e, --execute SQL       Execute a script and print its result sets
   -f, --file PATH         Read a SQL script
@@ -23,7 +26,7 @@ const usage = `Usage: doris-ts [options]
       --version           Print the package version
 
 Example:
-  doris-ts -e "SELECT 1" --json
+  ${cliName} -e "SELECT 1" --json
 
 Use an interactive terminal for the SQL prompt, or pipe a script to standard input.`;
 function port(value: string) {
@@ -139,7 +142,7 @@ async function main() {
 }
 main().catch((e) => {
   if (e instanceof Error && 'code' in e && e.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION') {
-    e.message = e.message.split('. To specify a positional argument')[0] + '\nRun doris-ts --help for usage.';
+    e.message = e.message.split('. To specify a positional argument')[0] + `\nRun ${cliName} --help for usage.`;
   }
   console.error(e.message);
   process.exitCode = 1;

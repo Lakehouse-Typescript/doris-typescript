@@ -2,7 +2,7 @@
 
 Run analytical SQL in Node.js and access the same tables through TypeScript, MySQL or HTTP. This independent implementation targets Apache Doris 4.1.6 for local analytics and integration tests. Keep data in memory or save commits to a local directory.
 
-Node.js 22.18+ · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/doris-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/doris-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.18+ · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/doris-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/doris-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -31,5 +31,11 @@ The [server example](examples/server.mjs) sends three CSV rows over HTTP to a ta
 Use `await Doris.open()` for an in-memory catalog or `await Doris.open('./data')` to keep it across runs. The [embedded example](GUIDE.md#query-an-embedded-database) shows how to create a table and query it with parameters.
 
 To install the library in a separate project, run `npm pack` in the checkout and install the resulting archive there.
+
+## Command line
+
+After `npm run build`, use `node dist/cli.js --help` for options or `node dist/cli.js --version` to check the version. The installed command is `doris-ts`.
+
+Run `node dist/cli.js -e "SELECT 42 AS answer" --json` to print `{"answer":42}`. To see how an imported table is queried, follow the [ledger export](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/ledger-search.md) from ClickHouse to Doris.
 
 [SQL guide](GUIDE.md) · [Local server](GUIDE.md#start-a-local-server) · [Development](GUIDE.md#development)
