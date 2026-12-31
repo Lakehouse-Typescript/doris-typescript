@@ -115,6 +115,29 @@ test('snapshots persist views, decimal data, labels and prepared transactions', 
   assert.deepEqual((await reopened.query('select sum(v) as total from q')).rows, [{ total: '26.00' }]);
 });
 
+test('a prepared delete preserves sequence order across commit and restart', async (t) => {
+  const path = await directory(t);
+  const db = await open(path);
+  t.after(() => db.close());
+  await db.exec(`create table t(k int, v bigint) unique key(k)
+    properties("function_column.sequence_col"="v");
+    insert into t values(1,1)`);
+  const prepared = await db.streamLoad('t', '1\t10', { mergeType: 'DELETE', twoPhaseCommit: true });
+  assert.equal(prepared.Status, 'Success', prepared.Message);
+  await db.close();
+  const staged = await open(path);
+  t.after(() => staged.close());
+  assert.deepEqual(await all(staged), [{ k: 1, v: 1 }]);
+  await staged.finishLoad(prepared.TxnId, 'commit');
+  await staged.close();
+  const reopened = await open(path);
+  t.after(() => reopened.close());
+  await reopened.query('insert into t values(1,9)');
+  assert.deepEqual(await all(reopened), []);
+  await reopened.query('insert into t values(1,11)');
+  assert.deepEqual(await all(reopened), [{ k: 1, v: 11 }]);
+});
+
 test('a process exit leaves the last durable commit and releases its directory', async (t) => {
   const path = await directory(t);
   const script = `import { open } from "doris-typescript";const db=await open(process.argv[1]);

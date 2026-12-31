@@ -1,7 +1,16 @@
 import type { Environment } from './dialect.js';
 import { select } from './query.js';
 import { checkPartitions } from './partition.js';
-import { columnOf, partitionOf, sequence, unique, type Catalog, type Column, type Table } from './schema.js';
+import {
+  columnOf,
+  partitionOf,
+  sequence,
+  unique,
+  type Catalog,
+  type Column,
+  type Deletion,
+  type Table,
+} from './schema.js';
 import { fail, lower, lex } from './sql.js';
 import { coerce, compare, Exact, json, type Row, type Value } from './types.js';
 
@@ -47,12 +56,51 @@ function combine(col: Column, a: Value, b: Value) {
   }
 }
 
+function keyOf(t: Table, row: Row) {
+  return json(t.keys.map((k) => row[k]));
+}
+
+// SQL DELETE already selected live rows. Keep their versions without rebuilding the key index.
+export function deleteRows(t: Table, affected: ReadonlyMap<number, Row>): Table {
+  const rows = t.rows.filter((_, i) => !affected.has(i));
+  const seq = sequence(t);
+  if (!seq || !affected.size) {
+    return { ...t, rows };
+  }
+  const deletions = new Map(t.deletions);
+  for (const i of affected.keys()) {
+    const row = t.rows[i];
+    const partition = t.partitioning ? partitionOf(t, row) : undefined;
+    deletions.set(keyOf(t, row), { sequence: row[seq], partition });
+  }
+  return { ...t, rows, deletions };
+}
+
+// Replacing a partition resets its sequence history, including keys without live rows.
+export function clearRows(t: Table, partitions?: string[]): Pick<Table, 'rows' | 'deletions'> {
+  if (!partitions) {
+    return { rows: [], deletions: undefined };
+  }
+  const selected = new Set(partitions);
+  const rows = t.rows.filter((row) => !selected.has(partitionOf(t, row)));
+  const deletions = t.deletions && new Map(t.deletions);
+  if (deletions) {
+    for (const [key, marker] of deletions) {
+      if (selected.has(marker.partition ?? t.name)) {
+        deletions.delete(key);
+      }
+    }
+  }
+  return { rows, deletions };
+}
+
 // A batch owns its row array. Committed rows stay immutable even when a later row fails.
 export class Writer {
   private readonly positions = new Map<string, number>();
   private readonly rows: (Row | undefined)[];
   private readonly now = new Date();
-  private readonly seq?: string;
+  private readonly seq?: Column;
+  private changedDeletions?: Map<string, Deletion>;
   private readonly keys: Column[];
   private next: bigint;
   readonly table: Table;
@@ -66,23 +114,61 @@ export class Writer {
       fail('SYNTAX', 'Partial updates require merge on write');
     if (opts.partitions) checkPartitions(t, opts.partitions);
     this.options = opts;
-    this.table = t.partitioning?.auto
-      ? { ...t, partitioning: { ...t.partitioning, partitions: t.partitioning.partitions.slice() } }
-      : t;
-    this.seq = sequence(t);
+    this.table = opts.overwrite ? { ...t, ...clearRows(t, opts.partitions) } : t;
+    if (t.partitioning?.auto) {
+      this.table = {
+        ...this.table,
+        partitioning: { ...t.partitioning, partitions: t.partitioning.partitions.slice() },
+      };
+    }
+    const seq = sequence(t);
+    this.seq = seq ? columnOf(t, seq) : undefined;
     this.next = t.next;
     this.keys = t.keys.map((k) => columnOf(t, k));
-    this.rows = opts.overwrite
-      ? opts.partitions
-        ? t.rows.filter((row) => !opts.partitions!.includes(partitionOf(t, row)))
-        : []
-      : t.rows.slice();
-    if (t.model !== 'DUPLICATE') this.rows.forEach((row, i) => this.positions.set(this.key(row!), i));
+    this.rows = opts.overwrite ? this.table.rows : t.rows.slice();
+    if (t.model !== 'DUPLICATE') {
+      this.rows.forEach((row, i) => this.positions.set(keyOf(t, row!), i));
+    }
   }
-  private key(row: Row) {
-    return json(this.table.keys.map((k) => row[k]));
+  private get deletions() {
+    return this.changedDeletions ?? this.table.deletions;
   }
-  add(input: InputRow, remove = this.options.delete) {
+  private route(row: Row) {
+    if (!this.table.partitioning) {
+      return;
+    }
+    const { partitions } = this.options;
+    const partition = partitionOf(this.table, row, !partitions);
+    if (partitions && !partitions.includes(partition)) {
+      fail('DATA', 'Row falls outside selected partitions');
+    }
+    return partition;
+  }
+  private store(key: string, position: number | undefined, row: Row, remove: boolean, partition?: string) {
+    // Only copy the map when a delete wins or a write replaces a delete.
+    if (this.seq && (remove || this.deletions?.has(key))) {
+      const changes = (this.changedDeletions ??= new Map(this.table.deletions));
+      if (remove) {
+        changes.set(key, { sequence: row[this.seq.name], partition });
+      } else {
+        changes.delete(key);
+      }
+    }
+    if (remove) {
+      if (position !== undefined) {
+        this.rows[position] = undefined;
+        this.positions.delete(key);
+      }
+    } else if (position !== undefined) {
+      this.rows[position] = row;
+    } else {
+      if (this.table.model !== 'DUPLICATE') {
+        this.positions.set(key, this.rows.length);
+      }
+      this.rows.push(row);
+    }
+  }
+  add(input: InputRow, remove = this.options.delete ?? false) {
     const t = this.table;
     let next = this.next;
     const row: Row = Object.create(null);
@@ -106,37 +192,49 @@ export class Writer {
         fail('DATA', 'Missing key column ' + col.name);
       fill(col);
     }
-    const key = t.model === 'DUPLICATE' ? '' : this.key(row);
+    const key = t.model === 'DUPLICATE' ? '' : keyOf(t, row);
     const position = this.positions.get(key),
       old = position === undefined ? undefined : this.rows[position];
     if (remove && t.model !== 'UNIQUE') fail('SYNTAX', 'Marked deletions require UNIQUE KEY');
-    if (this.seq && !this.options.partial && !supplied(this.seq) && !columnOf(t, this.seq).dynamic)
-      fail('DATA', 'Missing sequence column ' + this.seq);
-    for (const col of t.columns)
-      if (!Object.hasOwn(row, col.name) && (!remove || col.name === this.seq)) fill(col, old);
-    if (t.partitioning) {
-      const p = partitionOf(t, row, !this.options.partitions);
-      if (this.options.partitions && !this.options.partitions.includes(p))
-        fail('DATA', 'Row falls outside selected partitions');
+    // Resolve the version first. A stale partial write need not supply the
+    // required fields of a new row when its previous payload has been deleted.
+    const isStale = (seq: Column) => {
+      const { name, type, dynamic } = seq;
+      const previous = old ? old[name] : this.deletions?.get(key)?.sequence;
+      const specified = supplied(name);
+      if (!specified && !this.options.partial && !dynamic) {
+        fail('DATA', 'Missing sequence column ' + name);
+      }
+      if (!Object.hasOwn(row, name)) {
+        if (this.options.partial && !specified && previous !== undefined) {
+          row[name] = previous;
+        } else {
+          fill(seq, old);
+        }
+      }
+      return previous !== undefined && compare(row[name], previous, type) < 0;
+    };
+    const stale = this.seq && isStale(this.seq);
+    if (!remove) {
+      for (const col of t.columns) {
+        if (!Object.hasOwn(row, col.name) && (!stale || !this.options.partial || supplied(col.name))) {
+          fill(col, old);
+        }
+      }
     }
-    if (old && this.seq && compare(row[this.seq], old[this.seq], columnOf(t, this.seq).type) < 0) {
+    const partition = this.route(row);
+    if (stale) {
       this.count++;
       return;
     }
     if (old && t.model === 'AGGREGATE') {
-      for (const col of t.columns)
-        if (col.aggregate) row[col.name] = combine(col, old[col.name], row[col.name]);
-    }
-    if (remove) {
-      if (position !== undefined) {
-        this.rows[position] = undefined;
-        this.positions.delete(key);
+      for (const col of t.columns) {
+        if (col.aggregate) {
+          row[col.name] = combine(col, old[col.name], row[col.name]);
+        }
       }
-    } else if (position !== undefined) this.rows[position] = row;
-    else {
-      if (t.model !== 'DUPLICATE') this.positions.set(key, this.rows.length);
-      this.rows.push(row);
     }
+    this.store(key, position, row, remove, partition);
     this.next = next;
     this.count++;
   }
@@ -144,6 +242,7 @@ export class Writer {
     const t = {
       ...this.table,
       next: this.next,
+      deletions: this.deletions?.size ? this.deletions : undefined,
       rows: this.rows.filter((row): row is Row => row !== undefined),
     };
     await generated(catalog, env, t);

@@ -17,11 +17,20 @@ import {
   unique,
   validate,
   type Catalog,
+  type Column,
   type Table,
 } from './schema.js';
 import { Cursor, fail, lex, lower, quote, split, type Token } from './sql.js';
-import { coerce, result, type QueryResult, type Row } from './types.js';
-import { checkNames, defaultValue, generated, Writer, type InputRow } from './write.js';
+import { coerce, result, type QueryResult, type Row, type Value } from './types.js';
+import {
+  checkNames,
+  clearRows,
+  defaultValue,
+  deleteRows,
+  generated,
+  Writer,
+  type InputRow,
+} from './write.js';
 
 export function copyCatalog(source: Catalog): Catalog {
   const databases = new Map(
@@ -163,7 +172,7 @@ async function create(c: Cursor, catalog: Catalog, env: Environment) {
     db.tables.set(name, {
       ...source,
       name,
-      rows: [],
+      ...clearRows(source),
       next: source.columns.find((col) => col.auto != null)?.auto ?? 1n,
     });
     return result();
@@ -212,6 +221,26 @@ async function create(c: Cursor, catalog: Catalog, env: Environment) {
   return result([], [], selected?.rows.length ?? 0);
 }
 
+function modifyColumn(t: Table, col: Column) {
+  const old = columnOf(t, col.name);
+  if (t.keys.includes(col.name) || t.partitioning?.columns.includes(col.name))
+    fail('UNSUPPORTED', 'Changing key or partition types');
+  t.columns[t.columns.indexOf(old)] = col;
+  const convert = (input: Value) => {
+    const value = coerce(input, col.type, col.name);
+    if (!col.nullable && value === null) fail('DATA', 'Existing NULL in ' + col.name);
+    return value;
+  };
+  t.rows = t.rows.map((row) => ({ ...row, [col.name]: convert(row[col.name]) }));
+  if (t.deletions && col.name === sequence(t)) {
+    const deletions = new Map(t.deletions);
+    for (const [key, marker] of deletions) {
+      deletions.set(key, { ...marker, sequence: convert(marker.sequence) });
+    }
+    t.deletions = deletions;
+  }
+}
+
 async function alter(c: Cursor, catalog: Catalog, env: Environment) {
   c.expect('TABLE');
   const ref = c.name(env.database),
@@ -230,7 +259,7 @@ async function alter(c: Cursor, catalog: Catalog, env: Environment) {
     c.eat('FORCE');
     const current = t.partitioning ?? fail('SYNTAX', 'Expected a partitioned table');
     if (!optional) checkPartitions(t, [name]);
-    t.rows = t.rows.filter((row) => partitionOf(t, row) !== name);
+    Object.assign(t, clearRows(t, [name]));
     t.partitioning = { ...current, partitions: current.partitions.filter((p) => p.name !== name) };
   } else if (c.eat('ADD')) {
     c.eat('COLUMN');
@@ -250,16 +279,7 @@ async function alter(c: Cursor, catalog: Catalog, env: Environment) {
       return copy;
     });
   } else if (c.eat('MODIFY', 'COLUMN')) {
-    const col = column(c),
-      old = columnOf(t, col.name);
-    if (t.keys.includes(col.name) || t.partitioning?.columns.includes(col.name))
-      fail('UNSUPPORTED', 'Changing key or partition types');
-    t.columns[t.columns.indexOf(old)] = col;
-    t.rows = t.rows.map((row) => {
-      const value = coerce(row[col.name], col.type, col.name);
-      if (!col.nullable && value === null) fail('DATA', 'Existing NULL in ' + col.name);
-      return { ...row, [col.name]: value };
-    });
+    modifyColumn(t, column(c));
   } else if (c.eat('RENAME', 'COLUMN')) {
     const from = c.id();
     c.eat('TO');
@@ -276,8 +296,12 @@ async function alter(c: Cursor, catalog: Catalog, env: Environment) {
     c.eat('TO');
     t.name = c.id();
     if (db.tables.has(t.name)) fail('CATALOG', 'Table already exists: ' + t.name);
-  } else if (c.eat('SET')) t.properties = { ...t.properties, ...properties(c) };
-  else c.error('ADD, DROP, MODIFY, RENAME or SET');
+  } else if (c.eat('SET')) {
+    t.properties = { ...t.properties, ...properties(c) };
+    if (sequence(t) !== sequence(source)) {
+      t.deletions = undefined;
+    }
+  } else c.error('ADD, DROP, MODIFY, RENAME or SET');
   c.end();
   validate(t);
   if (t.columns.some((col) => col.generated)) {
@@ -348,8 +372,9 @@ async function mutate(c: Cursor, catalog: Catalog, env: Environment, remove: boo
     if (!partitions || partitions.includes(partitionOf(t, t.rows[i]))) affected.set(i, row);
   }
   let changed: Table;
-  if (remove) changed = { ...t, rows: t.rows.filter((_, i) => !affected.has(i)) };
-  else {
+  if (remove) {
+    changed = deleteRows(t, affected);
+  } else {
     const writer = new Writer(t, { partial: true });
     for (const [i, row] of affected) {
       delete row[idx];

@@ -38,6 +38,10 @@ export interface Partitioning {
   columns: string[];
   partitions: Partition[];
 }
+export interface Deletion {
+  sequence: Value;
+  partition?: string;
+}
 export interface Table {
   name: string;
   model: Model;
@@ -49,6 +53,7 @@ export interface Table {
   buckets?: number | 'AUTO';
   partitioning?: Partitioning;
   rows: Row[];
+  deletions?: ReadonlyMap<string, Deletion>;
   next: bigint;
   view?: Token[];
 }

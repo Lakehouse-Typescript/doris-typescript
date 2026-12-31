@@ -57,6 +57,12 @@ Check `Status`, `Message`, and the total, loaded, filtered, and unselected row c
 
 A prepared load becomes visible on commit. Use `finishLoad(label, 'abort')` to release a prepared batch. HTTP clients can use `PUT /api/{database}/_stream_load_2pc` with `txn_id` or `label` and `txn_operation` set to `commit` or `abort`. If the table changes after preparation, abort and retry with fresh data.
 
+### Out-of-order deletes
+
+On a `UNIQUE KEY` table with `function_column.sequence_col`, a Stream Load delete at version 10 prevents a late version 9 from bringing the row back. SQL `DELETE` uses the row's current version. An equal or newer version can insert the key again. A partial write that omits the sequence inherits the deleted version and uses defaults for other omitted fields.
+
+The catalog keeps one marker per deleted key, including its sequence and partition, across loads and restarts. A replacement row removes its marker. Truncating, overwriting or dropping a partition clears its markers. Changing the sequence mapping to a different column resets the table's delete history.
+
 ## Execution and storage
 
 - One Node.js process owns a catalog. Distribution keys, buckets, and replica settings are logical table metadata. Physical distribution, replication, and cluster administration belong to Apache Doris.
