@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, realpath, rename, rm } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import { deserialize, serialize } from 'node:v8';
 import type { Catalog } from './schema.js';
 import { DorisError, fail } from './sql.js';
@@ -13,25 +13,27 @@ export interface Storage {
   write(catalog: Catalog): Promise<void>;
   close(): Promise<void>;
 }
+
+// Keep a write reservation on one stable file. The OS releases it on process
+// exit, even after SIGKILL. Unlinking the file would let a second writer in.
+async function lockDirectory(dir: string): Promise<DatabaseSync> {
+  let lock: DatabaseSync | undefined;
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    lock = new DatabaseSync(join(dir, '.doris.lock.sqlite'));
+    lock.exec('BEGIN IMMEDIATE');
+    return lock;
+  } catch (cause) {
+    lock?.close();
+    throw new DorisError('STORAGE', 'Cannot lock database directory ' + dir, { cause });
+  }
+}
+
 export async function storage(path: string): Promise<Storage> {
   await mkdir(path, { recursive: true, mode: 0o700 });
   const dir = await realpath(path),
     file = join(dir, 'doris.bin');
-  const lock = createServer((socket) => socket.destroy());
-  const id = checksum(Buffer.from(dir)).toString('hex');
-  const socket =
-    process.platform === 'linux'
-      ? '\0doris-ts-' + id
-      : process.platform === 'win32'
-        ? '\\\\.\\pipe\\doris-ts-' + id
-        : join(dir, '.doris.lock');
-  await new Promise<void>((resolve, reject) => {
-    lock.once('error', (cause) =>
-      reject(new DorisError('STORAGE', 'Cannot lock database directory ' + dir, { cause })),
-    );
-    lock.listen(socket, resolve);
-  });
-  lock.unref();
+  const lock = await lockDirectory(dir);
   return {
     async read() {
       let bytes: Buffer;
@@ -77,8 +79,8 @@ export async function storage(path: string): Promise<Storage> {
         }
       }
     },
-    close() {
-      return new Promise<void>((resolve, reject) => lock.close((e) => (e ? reject(e) : resolve())));
+    async close() {
+      lock.close();
     },
   };
 }

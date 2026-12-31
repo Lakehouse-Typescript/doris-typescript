@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { promisify } from 'node:util';
 import { open } from 'doris-typescript';
 
@@ -146,6 +147,30 @@ test('a process exit leaves the last durable commit and releases its directory',
   const db = await open(path);
   t.after(() => db.close());
   assert.deepEqual(await all(db), [{ k: 1 }]);
+});
+
+test('a live writer excludes other processes until killed', async (t) => {
+  const path = await directory(t);
+  const script = `import { open } from 'doris-typescript';
+    const db = await open(process.argv[1]);
+    await db.exec('create table t(k int);insert into t values(7)');
+    process.on('disconnect', () => process.exit(1));
+    process.send('locked');`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script, path], {
+    stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+  });
+  const exited = once(child, 'exit');
+  try {
+    const [status] = await Promise.race([once(child, 'message'), exited]);
+    assert.equal(status, 'locked');
+    await assert.rejects(open(path), { code: 'STORAGE' });
+  } finally {
+    child.kill('SIGKILL');
+    await exited;
+  }
+  const db = await open(path);
+  t.after(() => db.close());
+  assert.deepEqual(await all(db), [{ k: 7 }]);
 });
 
 test('snapshot checksum errors release the directory for recovery', async (t) => {

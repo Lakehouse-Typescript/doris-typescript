@@ -37,6 +37,8 @@ try {
 
 Use `Doris.open('./data')` for persistence. A fresh catalog starts with the database `test`. To choose its name, pass `{ database: 'shop' }` as the second argument. Give each directory one owner and open extra sessions with `db.connect()`.
 
+Stop older writers before upgrading a persistent directory. Earlier versions used a socket lock. Current versions hold a write reservation on `.doris.lock.sqlite` through Node's built-in SQLite module. Use a local filesystem with file locking and leave this file in place. Closing the database or terminating its process releases the reservation. The catalog and data stay in `doris.bin`.
+
 | Method | Behavior |
 | --- | --- |
 | `query(sql, params?, options?)` | Runs one statement and returns `columns`, `rows`, and `affectedRows` |

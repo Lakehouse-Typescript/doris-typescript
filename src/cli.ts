@@ -142,7 +142,8 @@ async function main() {
 }
 main().catch((e) => {
   if (e instanceof Error && 'code' in e && e.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION') {
-    e.message = e.message.split('. To specify a positional argument')[0] + `\nRun ${cliName} --help for usage.`;
+    e.message =
+      e.message.split('. To specify a positional argument')[0] + `\nRun ${cliName} --help for usage.`;
   }
   console.error(e.message);
   process.exitCode = 1;
