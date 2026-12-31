@@ -242,8 +242,10 @@ export async function stageLoad(
       await readRows(data, map.names, o, r, write);
     }
     if (r.NumberTotalRows === 0) fail('DATA', 'No data to load');
-    if (r.NumberFilteredRows > ratio * (r.NumberTotalRows - r.NumberUnselectedRows))
+    const considered = r.NumberTotalRows - r.NumberUnselectedRows;
+    if (considered > 0 && r.NumberFilteredRows / considered > ratio) {
       fail('DATA', 'Too many filtered rows' + (firstError ? ' — ' + firstError : ''));
+    }
     const after = await writer.finish(catalog, env);
     // An upload may span other commits. Publish only its own change against
     // the latest catalog, assigning the transaction ID inside the commit queue.

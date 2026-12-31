@@ -38,6 +38,20 @@ test('Stream Load rejects entire bad batches and failed labels remain reusable',
   assert.equal((await db.query("show stream load where label='orders_42'")).rows[0].LoadedRows, 2);
 });
 
+test('filter ratio accepts the exact limit after excluding unselected rows', async (t) => {
+  const db = await database(t, 'create table orders(id int) duplicate key(id)');
+  const data = 'bad\n'.repeat(29) + '1\n'.repeat(71) + '0\n';
+  const options = { where: 'id > 0', maxFilterRatio: 0.29 };
+  const over = await db.streamLoad('orders', data + 'bad\n', options);
+  assert.equal(over.Status, 'Fail');
+  const at = await db.streamLoad('orders', data, options);
+  assert.equal(at.Status, 'Success', at.Message);
+  assert.equal(at.NumberFilteredRows, 29);
+  assert.equal(at.NumberUnselectedRows, 1);
+  assert.equal(at.NumberLoadedRows, 71);
+  assert.equal((await list(db)).length, 71);
+});
+
 test('CSV names, custom separators, quoted fields, embedded newlines, escapes and NULL', async (t) => {
   const db = await database(t);
   const r = await db.streamLoad(
