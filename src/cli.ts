@@ -22,8 +22,8 @@ const usage = `Usage: ${cliName} [options]
       --mysql-port PORT   MySQL port (default 9030, 0 for a free port)
       --http-port PORT    HTTP port (default 8030, 0 for a free port)
   -u, --user NAME         Login name (default root). Set DORIS_PASSWORD for both listeners
-  -h, --help              Print this help
-      --version           Print the package version
+  -h, --help              Show this help
+      --version           Print the installed version
 
 Example:
   ${cliName} -e "SELECT 1" --json

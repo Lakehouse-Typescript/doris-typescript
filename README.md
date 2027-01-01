@@ -40,9 +40,24 @@ Run `node dist/cli.js -e "SELECT 42 AS answer" --json` to print `{"answer":42}`.
 
 [SQL guide](GUIDE.md) · [Local server](GUIDE.md#start-a-local-server) · [Development](GUIDE.md#development)
 
+## Run the example locally
+
+From the repository root, run `npm run demo` after installing dependencies to try the [local example](examples/sales.mjs). Check how the two Oslo sales combine into one row with three units.
+
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `doris-ts` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `doris-ts`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `doris-ts` from that project.
 
 ```sh
 npm install

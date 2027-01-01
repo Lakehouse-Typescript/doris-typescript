@@ -1,5 +1,9 @@
 # Supported behavior
 
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Guide](GUIDE.md)
+
+[Data and SQL](#data-and-sql) · [Stream Load](#stream-load) · [Execution and storage](#execution-and-storage) · [Reference checks](#reference-checks)
+
 The compatibility target is [Apache Doris 4.1.6](https://doris.apache.org/download/). The tables below describe the implemented subset and the local execution model.
 
 ## Data and SQL

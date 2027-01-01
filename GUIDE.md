@@ -1,6 +1,8 @@
 # Doris SQL, embedded queries and local servers
 
-[Quick start](README.md) · [Server setup](#start-a-local-server) · [Development](#development)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
+
+[Server setup](#start-a-local-server) · [Development](#development)
 
 ## Query an embedded database
 
