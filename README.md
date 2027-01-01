@@ -2,7 +2,7 @@
 
 Run analytical SQL in Node.js and access the same tables through TypeScript, MySQL or HTTP. This independent implementation targets Apache Doris 4.1.6 for local analytics and integration tests. Keep data in memory or save commits to a local directory.
 
-Node.js 22.18+ · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/doris-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/doris-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.18+ · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/doris-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/doris-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -39,3 +39,15 @@ After `npm run build`, use `node dist/cli.js --help` for options or `node dist/c
 Run `node dist/cli.js -e "SELECT 42 AS answer" --json` to print `{"answer":42}`. To see how an imported table is queried, follow the [ledger export](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/ledger-search.md) from ClickHouse to Doris.
 
 [SQL guide](GUIDE.md) · [Local server](GUIDE.md#start-a-local-server) · [Development](GUIDE.md#development)
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `doris-ts` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/doris-ts" --version
+```
