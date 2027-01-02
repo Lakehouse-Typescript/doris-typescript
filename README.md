@@ -1,4 +1,4 @@
-# Doris TypeScript
+# Doris TypeScript - Embedded OLAP database with MySQL and HTTP interfaces
 
 Run analytical SQL in Node.js and access the same tables through TypeScript, MySQL or HTTP. This independent implementation targets Apache Doris 4.1.6 for local analytics and integration tests. Keep data in memory or save commits to a local directory.
 
